@@ -77,11 +77,15 @@ test('两个安装脚本都有「后端不可用时改取站点静态包」的�
 
 test('后端连不上时：listSkills 降级到内置目录，publishSkill 报 backend_down', async () => {
   const cat = build()
+  // CI 上没有 .env.local（已 gitignore）—— 自己给一份假端点，让 READY 为真。
+  // 进程环境变量优先级高于 .env.local，本地也一样生效。
+  const prevUrl = process.env.VITE_SUPABASE_URL
+  const prevKey = process.env.VITE_SUPABASE_ANON_KEY
+  process.env.VITE_SUPABASE_URL = 'https://fake.supabase.co'
+  process.env.VITE_SUPABASE_ANON_KEY = 'fake-anon-key'
   const server = await createSsrServer()
   const realFetch = globalThis.fetch
-  const calls = []
-  globalThis.fetch = async (url, init) => {
-    calls.push(String(url))
+  globalThis.fetch = async (url) => {
     if (String(url).endsWith('catalog.json')) {
       return { ok: true, json: async () => cat }
     }
@@ -90,7 +94,7 @@ test('后端连不上时：listSkills 降级到内置目录，publishSkill 报 b
   }
   try {
     const api = await server.ssrLoadModule('/src/lib/skills-api.js')
-    assert.equal(api.READY, true, '本测试需要 .env.local 里配了 Supabase（READY 为真）')
+    assert.equal(api.READY, true, '本测试需要 READY 为真（上面已注入假端点）')
     assert.equal(api.fallbackActive.value, false)
 
     const r = await api.listSkills({ limit: 100 })
@@ -113,5 +117,9 @@ test('后端连不上时：listSkills 降级到内置目录，publishSkill 报 b
   } finally {
     globalThis.fetch = realFetch
     await server.close()
+    if (prevUrl === undefined) delete process.env.VITE_SUPABASE_URL
+    else process.env.VITE_SUPABASE_URL = prevUrl
+    if (prevKey === undefined) delete process.env.VITE_SUPABASE_ANON_KEY
+    else process.env.VITE_SUPABASE_ANON_KEY = prevKey
   }
 })

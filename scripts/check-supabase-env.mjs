@@ -6,8 +6,10 @@
  * 最难发现，所以必须在构建日志里点出来。
  *
  * 判据分两档（别把不该红的搞红，那会训练人忽略红灯）：
- *   ::warning  只在「不影响功能」的问题上（比如 key 首尾有空白，源码有 .trim() 兜着）
- *   ::error    让构建红：key 不是 anon / ref 对不上 / 已过期 / 接口打不通
+ *   ::warning  只在「不影响功能」的问题上（比如 key 首尾有空白，源码有 .trim() 兜着）；
+ *              **后端连不上 / 5xx 也算 warning** —— 2026-12-25 起站点有内置目录兜底，
+ *              降级期间照样能发布，但日志里要响一声
+ *   ::error    让构建红：key 不是 anon / ref 对不上 / 已过期 / 接口 4xx
  *
  * ⚠️ 这个脚本**必须有一条会 exit 1 的路径**。只 echo 出变量长度不叫检查 ——
  *    那会在日志里留下一个看起来像证据的东西（主站踩过这个坑）。
@@ -122,6 +124,15 @@ const probe = async () => {
       signal: ctrl.signal,
     })
     if (!res.ok) {
+      // 5xx = 后端自己挂了（项目被暂停 / 删除等），和「连不上」同类：
+      // 站点会降级到内置目录，不阻塞发布，但要响一声（见下面的 catch）。
+      if (res.status >= 500) {
+        warn(
+          `list_skills 返回 HTTP ${res.status}：线上会以降级模式运行` +
+            '（只显示内置目录里的技能，上传 / 评分不落库）。',
+        )
+        return
+      }
       fail(
         `list_skills 返回 HTTP ${res.status}。` +
           (res.status === 404
@@ -137,7 +148,13 @@ const probe = async () => {
     }
     console.log(`✅ Supabase 就绪：ref=${ref}，list_skills 正常，当前技能数 ${data.total}`)
   } catch (e) {
-    fail(`连不上 Supabase：${e?.name === 'AbortError' ? '请求超时' : e?.message}`)
+    // 2026-12-25 起：后端连不上（域名解析不了 / 超时 / 拒绝连接）不再让构建红 ——
+    // 站点有内置目录兜底，照样能发布；但必须在日志里响一声，不能静默降级。
+    // 配置类错误（上面那些 fail）仍然会让构建红。
+    warn(
+      `连不上 Supabase（${e?.name === 'AbortError' ? '请求超时' : e?.message}）：` +
+        '线上会以降级模式运行（只显示内置目录里的技能，上传 / 评分不落库）。',
+    )
   } finally {
     clearTimeout(timer)
   }

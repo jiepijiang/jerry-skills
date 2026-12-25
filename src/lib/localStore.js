@@ -38,6 +38,48 @@ let deletedSeeds = null // Set<slug>
 let myRatings = null // Map<slug, number>：本地这台浏览器打过的分
 let building = null
 let warnedAuth = false
+let catalogPromise = null
+/** 后端降级时置真（由 skills-api 调 useCatalogOnly）：只保留内置目录，不混入演示种子 */
+let catalogOnly = false
+
+/**
+ * 后端降级时由 skills-api 调用：页面上只该有真实入库过的技能，
+ * 5 个演示种子（假下载量 / 假评分）不能混进来。
+ * 已经构建过就丢掉重来，下一次 ensureLocal() 按新模式重建。
+ */
+export function useCatalogOnly() {
+  if (catalogOnly) return
+  catalogOnly = true
+  records = null
+  building = null
+}
+
+/**
+ * 内置目录（public/catalog.json）—— 由 scripts/gen-catalog.mjs 在构建期从
+ * supabase/seed-ui/*.sql 生成，是已经入库过的 42 个 UI 技能的快照。
+ *
+ * 为什么要有：线上共用的 Supabase 项目哪天连不上（2026-12-25 就真发生了，
+ * 项目域名直接 NXDOMAIN），页面不能只剩一句「网络连接失败」—— 至少得能把
+ * 内置目录里的技能列出来、看详情、下载。
+ *
+ * 只读一次；拿不到就返回空数组（不影响本地演示模式原有的 5 个种子）。
+ */
+async function loadCatalog() {
+  if (catalogPromise) return catalogPromise
+  catalogPromise = (async () => {
+    if (typeof fetch !== 'function') return []
+    try {
+      const base = import.meta.env.BASE_URL || '/'
+      const res = await fetch(`${base}catalog.json`)
+      if (!res.ok) return []
+      const arr = await res.json()
+      return Array.isArray(arr) ? arr.filter((r) => r && r.slug && r.bundle_b64) : []
+    } catch {
+      return []
+    }
+  })()
+  return catalogPromise
+}
 
 function readLS() {
   try {
@@ -136,6 +178,33 @@ export async function ensureLocal() {
     deletedSeeds = readDeleted()
     myRatings = readRatings()
 
+    // 内置目录：真实的 42 个 UI 技能（先放，让它们压过同名的演示种子）。
+    // 不编造下载量 / 安装量 / 评分票底 —— 那些数字在线上本来就是 0（或来自真实用户）。
+    for (const c of await loadCatalog()) {
+      if (deletedSeeds.has(c.slug)) continue
+      map.set(c.slug, {
+        slug: c.slug,
+        name: c.name,
+        description: c.description,
+        category: c.category || 'other',
+        tags: c.tags || [],
+        version: c.version,
+        license: c.license,
+        author: c.author || 'Skill Hub',
+        readme: c.readme,
+        files: c.files,
+        file_count: c.file_count,
+        total_bytes: c.total_bytes,
+        hash: c.hash,
+        bundle_b64: c.bundle_b64,
+        downloads: 0,
+        installs: 0,
+        created_at: c.created_at,
+      })
+    }
+
+    // 5 个演示种子只在「本地演示模式」（未配置后端）时出现 ——
+    // 后端降级时页面上应该只有真实入库过的技能，不能混进假数据。
     let i = 0
     for (const seed of SEED_SKILLS) {
       const r = await parseSeed(seed.files)
@@ -144,7 +213,8 @@ export async function ensureLocal() {
       // ⚠️ 先 i++ 再判断要不要跳过：否则删掉一条之后，后面几条的
       //    初始下载量会整体往前挪一格，「最多下载」的排序看着就变了
       const idx = i++
-      if (deletedSeeds.has(s.slug)) continue
+      if (catalogOnly) continue
+      if (deletedSeeds.has(s.slug) || map.has(s.slug)) continue
       // 评分票底：人数 6~22、平均分 4.1~4.7。理由同下面的 downloads ——
       // 没有票底的话「评分最高」在本地永远排不出东西（一台浏览器只有一票）。
       const seedCnt = 6 + ((idx * 5) % 17)

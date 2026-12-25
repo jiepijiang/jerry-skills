@@ -31,6 +31,10 @@ pnpm-error.log*
 # ⚠️ 两个都要列 —— 漏掉一个的后果是「某个平台的安装脚本带着上一台机器的端点进仓库」。
 public/install.sh
 public/install.ps1
+# 内置目录：由 scripts/gen-catalog.mjs 在构建期从 supabase/seed-ui/*.sql 生成
+# （后端不可用时页面就靠它兜底）。和 install.sh 一样是构建期产物，不进仓库。
+public/catalog.json
+public/skills/
 
 # 本机 AI 工作区（项目记忆等本地状态，不随仓库分发）
 .workbuddy-ai

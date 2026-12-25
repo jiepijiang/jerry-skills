@@ -1,6 +1,6 @@
 <script setup>
 import AppIcon from './AppIcon.vue'
-import { READY } from '@/lib/skills-api'
+import { READY, fallbackActive } from '@/lib/skills-api'
 </script>
 
 <template>
@@ -14,6 +14,18 @@ import { READY } from '@/lib/skills-api'
     <span>
       当前是<b>本地演示模式</b>（未配置 Supabase）：上传的技能只存在这台机器的浏览器里，
       别人看不到，下载量也不会真的累计。
+    </span>
+  </div>
+
+  <!--
+    已配置后端、但后端连不上（域名解析失败 / 5xx / 函数不存在）时的降级提示。
+    同样是「不能假装它是真的」：列表里是站内内置目录，下载量 / 评分只记在本机。
+  -->
+  <div v-else-if="fallbackActive" class="local-banner" role="status">
+    <AppIcon name="info" :size="16" />
+    <span>
+      后端暂时不可用（连接不上数据库），当前显示的是站内<b>内置目录</b>：
+      上传与站主删除不可用，下载量、安装量与评分只记在这台浏览器里。
     </span>
   </div>
 </template>

@@ -168,34 +168,61 @@ try {
     'Content-Type'  = 'application/json'
   }
 
+  $Raw = $null
+  $FailMsg = ''
+  $FailHint = ''
+
   try {
     # -Body 传 UTF-8 字节，不传字符串：Windows PowerShell 5.1 会把字符串请求体按
     # ASCII/Latin-1 编码，中文 slug 会被写坏，服务端看到的是乱码 → 报 not_found。
     $Resp = Invoke-RestMethod -Uri "${Endpoint}/rest/v1/rpc/download_skill" -Method Post `
       -Headers $Headers -Body ([Text.Encoding]::UTF8.GetBytes($Body)) -TimeoutSec 60
-  } catch {
-    Stop-Install "网络请求失败：$($_.Exception.Message)"
-  }
 
-  if (-not $Resp.ok) {
-    $Code = if ($Resp.code) { $Resp.code } else { 'unknown' }
-    $Msg = switch ($Code) {
-      'not_found' { '没有找到这个技能（slug 写错了？）' }
-      'invalid_payload' { '请求参数不对' }
-      default { "下载失败（${Code}）" }
+    if (-not $Resp.ok) {
+      $Code = if ($Resp.code) { $Resp.code } else { 'unknown' }
+      $FailMsg = switch ($Code) {
+        'not_found' { '没有找到这个技能（slug 写错了？）' }
+        'invalid_payload' { '请求参数不对' }
+        default { "下载失败（${Code}）" }
+      }
+      # 中文技能名在 Windows 上还有**第二个**失败原因：终端的代码页把命令行参数
+      # 传坏了。这个提示能省掉一轮「我明明复制对了」的排查。
+      $FailHint = if ($Code -eq 'not_found') {
+        '如果技能名是中文，也可能是终端的编码把参数传坏了 —— 可以改用「下载 .zip」或 AI Agent 安装。'
+      } else { '' }
+    } else {
+      try {
+        $Raw = [Convert]::FromBase64String($Resp.bundle_b64)
+      } catch {
+        $FailMsg = "技能包解码失败：$($_.Exception.Message)"
+      }
     }
-    # 中文技能名在 Windows 上还有**第二个**失败原因：终端的代码页把命令行参数
-    # 传坏了。这个提示能省掉一轮「我明明复制对了」的排查。
-    $Hint = if ($Code -eq 'not_found') {
-      '如果技能名是中文，也可能是终端的编码把参数传坏了 —— 可以改用「下载 .zip」或 AI Agent 安装。'
-    } else { '' }
-    Stop-Install $Msg -Hint $Hint
+  } catch {
+    $FailMsg = "网络请求失败：$($_.Exception.Message)"
   }
 
-  try {
-    $Raw = [Convert]::FromBase64String($Resp.bundle_b64)
-  } catch {
-    Stop-Install "技能包解码失败：$($_.Exception.Message)"
+  # 兜底：后端不可用（连不上 / 5xx）时，改从站点取构建期生成的静态包
+  #   ${Site}/skills/${Slug}.zip（见 scripts/gen-catalog.mjs，只覆盖内置目录里的技能）。
+  # 拿到的字节同样要过 PK 检查，免得把 404 页面当 zip 写进磁盘。
+  if (-not $Raw) {
+    $StaticZip = Join-Path $Tmp 'skill.zip'
+    try {
+      $Wc = New-Object Net.WebClient
+      $Wc.Headers.Add('User-Agent', 'jerry-skills-installer')
+      $Wc.DownloadFile("${Site}/skills/${Slug}.zip", $StaticZip)
+      $Bytes = [IO.File]::ReadAllBytes($StaticZip)
+      if ($Bytes.Length -ge 2 -and $Bytes[0] -eq 0x50 -and $Bytes[1] -eq 0x4B) {
+        $Raw = $Bytes
+        Write-Host '→ 后端不可用，已改用站点的静态技能包'
+      }
+    } catch {
+      $Raw = $null
+    }
+  }
+
+  if (-not $Raw) {
+    if ($FailHint) { Stop-Install $FailMsg -Hint $FailHint }
+    Stop-Install $FailMsg
   }
 
   # 真·zip 检查：前两字节必须是 PK（否则就是在往磁盘上写垃圾）

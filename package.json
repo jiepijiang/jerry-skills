@@ -8,8 +8,8 @@
     "dev": "vite",
     "build": "vite build",
     "preview": "vite preview",
-    "predev": "node scripts/gen-installers.mjs",
-    "prebuild": "node scripts/gen-installers.mjs",
+    "predev": "node scripts/gen-installers.mjs && node scripts/gen-catalog.mjs",
+    "prebuild": "node scripts/gen-installers.mjs && node scripts/gen-catalog.mjs",
     "check:env": "node scripts/check-supabase-env.mjs",
     "check:meta": "node scripts/check-meta.mjs",
     "test": "node --test scripts/tests/*.test.mjs"

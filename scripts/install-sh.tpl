@@ -115,26 +115,19 @@ trap 'rm -rf "$TMP"' EXIT
 
 echo "→ 正在获取 $SLUG …"
 
-HTTP_CODE="$(curl -sS -o "$TMP/resp.json" -w '%{http_code}' \
+# 主路径：后端 RPC（取包 + 下载量 +1 在同一个事务里）。
+# 兜底路径：后端不可用时（域名解析不了 / 5xx），改从站点取构建期生成的静态包
+#   $SITE/skills/$SLUG.zip（见 scripts/gen-catalog.mjs，只覆盖内置目录里的技能）。
+GOT=0
+HTTP_CODE="$(curl -s -o "$TMP/resp.json" -w '%{http_code}' \
   -X POST "$ENDPOINT/rest/v1/rpc/download_skill" \
   -H 'Content-Type: application/json' \
   -H "apikey: $ANON_KEY" \
   -H "Authorization: Bearer $ANON_KEY" \
-  --data "{\"p_slug\":\"$SLUG\"}")" || {
-  echo "网络请求失败，请检查网络后重试。" >&2
-  exit 1
-}
-
-if [ "$HTTP_CODE" != "200" ]; then
-  # 同上的理由：${HTTP_CODE} 后面紧跟「）」，必须加花括号
-  echo "请求失败（HTTP ${HTTP_CODE}）。" >&2
-  head -c 400 "$TMP/resp.json" >&2 || true
-  echo >&2
-  exit 1
-fi
+  --data "{\"p_slug\":\"$SLUG\"}")" || HTTP_CODE="000"
 
 # 用 python 解析 + 解码：**不用 jq**（不是每台机器都有），也不靠 grep 匹配 JSON
-python3 - "$TMP/resp.json" "$TMP" <<'PY'
+if [ "$HTTP_CODE" = "200" ] && python3 - "$TMP/resp.json" "$TMP" <<'PY'
 import base64, json, os, sys
 
 path, outdir = sys.argv[1], sys.argv[2]
@@ -167,6 +160,28 @@ with open(os.path.join(outdir, 'skill.zip'), 'wb') as fh:
     fh.write(raw)
 print(data.get('filename') or 'skill.zip')
 PY
+then
+  GOT=1
+fi
+
+if [ "$GOT" != "1" ]; then
+  # 后端没给包 → 试站点的静态包（前两字节必须是 PK，免得把 404 页面当 zip 解）
+  if curl -fsSL "$SITE/skills/$SLUG.zip" -o "$TMP/skill.zip" 2>/dev/null \
+    && [ "$(head -c 2 "$TMP/skill.zip")" = "PK" ]; then
+    echo "→ 后端不可用，已改用站点的静态技能包"
+  else
+    if [ "$HTTP_CODE" = "000" ]; then
+      echo "网络请求失败，请检查网络后重试。" >&2
+    elif [ "$HTTP_CODE" != "200" ]; then
+      # 同上的理由：${HTTP_CODE} 后面紧跟「）」，必须加花括号
+      echo "请求失败（HTTP ${HTTP_CODE}）。" >&2
+      head -c 400 "$TMP/resp.json" >&2 || true
+      echo >&2
+    fi
+    echo "也未能从站点取到静态包（${SITE}/skills/${SLUG}.zip）。" >&2
+    exit 1
+  fi
+fi
 
 TARGET="$TARGET_ROOT/$SLUG"
 

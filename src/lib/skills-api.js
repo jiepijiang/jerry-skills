@@ -3,48 +3,109 @@
  * ---------------------------------------------------------------------------
  * 上层（页面）只认这一层，不关心后端是 Supabase 还是本地演示。
  * 每个方法都做同一件事：READY → 打 RPC；否则 → 走 localStore 并留痕。
+ *
+ * 还有一种情况：READY 但**后端连不上**（域名解析不了 / 5xx / 函数不存在）。
+ * 这时读操作降级到 localStore（里面含内置目录），写操作（上传 / 站主删除）
+ * 明确报 backend_down —— 不假装发布成功。降级状态放在 fallbackActive 里，
+ * 页面横幅据此提示（见 LocalModeBanner）。
  */
+import { ref } from 'vue'
 import { READY, rpc, SkillError, warnLocalMode } from './supabase'
 import * as local from './localStore'
 import { fromBase64, toBase64 } from './parseSkill'
 
 export { READY, SkillError }
 
-/** 列表。返回 { total, items } */
-export async function listSkills({ q = '', category = 'all', sort = 'new', limit = 24, offset = 0 } = {}) {
+/** 后端已被判定为不可用（当前会话内）。只用于界面提示与拦截写操作 */
+export const fallbackActive = ref(false)
+
+let fallbackWarned = false
+
+/** 哪些错误算「后端不可用」——参数错 / 限流 / 没找到不算，那些是正常业务失败 */
+export function isBackendDown(e) {
+  if (!(e instanceof SkillError)) return false
+  return (
+    e.code === 'network' ||
+    e.code === 'timeout' ||
+    e.code === 'server' ||
+    e.code === 'http_404' ||
+    /^http_5\d\d$/.test(e.code)
+  )
+}
+
+function markFallback(e) {
+  fallbackActive.value = true
+  // 降级期间页面上只保留真实入库过的内置目录，不混入本地演示种子
+  local.useCatalogOnly()
+  if (fallbackWarned) return
+  fallbackWarned = true
+  console.warn(
+    `[jerry-skills] 后端暂时不可用（${e?.code || e?.message || 'network'}），` +
+      '已降级到内置目录：可以浏览 / 下载 / 安装，上传与站主删除暂不可用，' +
+      '下载量、安装量与评分只记在这台浏览器里。',
+  )
+}
+
+/**
+ * 读操作的统一包装：先打 RPC，后端不可用就降级到 localStore。
+ * 不做「已降级就直接走本地」的短路 —— 每次都先试一下 RPC，后端恢复后下一次请求自动切回。
+ */
+async function readOrFallback(callRpc, fallback) {
   if (!READY) {
     warnLocalMode()
-    return local.localList({ q, category, sort, limit, offset })
+    return fallback()
   }
-  const d = await rpc('list_skills', {
-    p_query: q,
-    p_category: category,
-    p_sort: sort,
-    p_limit: limit,
-    p_offset: offset,
-  })
-  return { total: Number(d.total) || 0, items: Array.isArray(d.items) ? d.items : [] }
+  try {
+    return await callRpc()
+  } catch (e) {
+    if (!isBackendDown(e)) throw e
+    markFallback(e)
+    return fallback()
+  }
+}
+
+/** 列表。返回 { total, items } */
+export async function listSkills({ q = '', category = 'all', sort = 'new', limit = 24, offset = 0 } = {}) {
+  const args = { q, category, sort, limit, offset }
+  return readOrFallback(
+    async () => {
+      const d = await rpc('list_skills', {
+        p_query: q,
+        p_category: category,
+        p_sort: sort,
+        p_limit: limit,
+        p_offset: offset,
+      })
+      return { total: Number(d.total) || 0, items: Array.isArray(d.items) ? d.items : [] }
+    },
+    () => local.localList(args),
+  )
 }
 
 /** 详情（含 readme 与文件表，**不含** zip 体积） */
 export async function getSkill(slug) {
-  if (!READY) {
-    warnLocalMode()
-    return local.localGet(slug)
-  }
-  const d = await rpc('get_skill', { p_slug: slug })
-  return d.skill || null
+  return readOrFallback(
+    async () => {
+      const d = await rpc('get_skill', { p_slug: slug })
+      return d.skill || null
+    },
+    () => local.localGet(slug),
+  )
 }
 
 /**
  * 发布。`skill` 是 parseSkill() 的产物（带 bundle: Uint8Array）。
  * 返回 { slug, code }，code ∈ created | exists。
+ *
+ * ⚠️ 后端不可用时**不能**降级到本地存储 —— 那会让用户以为发出去了，
+ *    实际只有自己浏览器看得到（这正是本项目最忌讳的「静默假成功」）。
  */
 export async function publishSkill(skill) {
   if (!READY) {
     warnLocalMode()
     return local.localPublish(skill)
   }
+  if (fallbackActive.value) throw new SkillError('backend_down')
 
   const payload = {
     name: skill.name,
@@ -62,28 +123,38 @@ export async function publishSkill(skill) {
     bundle_b64: toBase64(skill.bundle),
   }
 
-  const d = await rpc('publish_skill', { p_payload: payload }, { timeout: 60000 })
-  return { slug: d.slug, code: d.code }
+  try {
+    const d = await rpc('publish_skill', { p_payload: payload }, { timeout: 60000 })
+    return { slug: d.slug, code: d.code }
+  } catch (e) {
+    if (isBackendDown(e)) {
+      markFallback(e)
+      throw new SkillError('backend_down')
+    }
+    throw e
+  }
 }
 
 /** 下载。返回 { filename, bytes, downloads }，并把下载量 +1 */
 export async function downloadSkill(slug) {
-  if (!READY) {
-    warnLocalMode()
-    return local.localDownload(slug)
-  }
-  const d = await rpc('download_skill', { p_slug: slug }, { timeout: 60000 })
-  return { filename: d.filename || `${slug}.zip`, bytes: fromBase64(d.bundle_b64), downloads: d.downloads }
+  return readOrFallback(
+    async () => {
+      const d = await rpc('download_skill', { p_slug: slug }, { timeout: 60000 })
+      return { filename: d.filename || `${slug}.zip`, bytes: fromBase64(d.bundle_b64), downloads: d.downloads }
+    },
+    () => local.localDownload(slug),
+  )
 }
 
 /** 记一次「安装」（点了复制安装命令 / 走了 agent 安装）。返回 { installs } */
 export async function registerInstall(slug) {
-  if (!READY) {
-    warnLocalMode()
-    return local.localInstall(slug)
-  }
-  const d = await rpc('register_install', { p_slug: slug })
-  return { installs: d.installs }
+  return readOrFallback(
+    async () => {
+      const d = await rpc('register_install', { p_slug: slug })
+      return { installs: d.installs }
+    },
+    () => local.localInstall(slug),
+  )
 }
 
 /**
@@ -95,12 +166,13 @@ export async function registerInstall(slug) {
  * 而且会把覆盖之后的平均分一起回来，省一次往返。
  */
 export async function rateSkill(slug, score) {
-  if (!READY) {
-    warnLocalMode()
-    return local.localRate(slug, score)
-  }
-  const d = await rpc('rate_skill', { p_slug: slug, p_score: score })
-  return { my_score: d.my_score, rating_avg: d.rating_avg, rating_count: d.rating_count }
+  return readOrFallback(
+    async () => {
+      const d = await rpc('rate_skill', { p_slug: slug, p_score: score })
+      return { my_score: d.my_score, rating_avg: d.rating_avg, rating_count: d.rating_count }
+    },
+    () => local.localRate(slug, score),
+  )
 }
 
 /* -------------------------------------------------------------- 站主专属 */
@@ -120,8 +192,17 @@ export async function adminCheck(token) {
     warnLocalMode()
     return local.localAdminCheck(token)
   }
-  await rpc('skill_admin_check', { p_token: token })
-  return true
+  if (fallbackActive.value) throw new SkillError('backend_down')
+  try {
+    await rpc('skill_admin_check', { p_token: token })
+    return true
+  } catch (e) {
+    if (isBackendDown(e)) {
+      markFallback(e)
+      throw new SkillError('backend_down')
+    }
+    throw e
+  }
 }
 
 /** 删除技能（站主专属，硬删 + 服务端留回收站）。返回 { slug, name } */
@@ -130,8 +211,17 @@ export async function adminDelete(slug, token) {
     warnLocalMode()
     return local.localAdminDelete(slug, token)
   }
-  const d = await rpc('skill_admin_delete', { p_slug: slug, p_token: token }, { timeout: 30000 })
-  return { slug: d.slug, name: d.name }
+  if (fallbackActive.value) throw new SkillError('backend_down')
+  try {
+    const d = await rpc('skill_admin_delete', { p_slug: slug, p_token: token }, { timeout: 30000 })
+    return { slug: d.slug, name: d.name }
+  } catch (e) {
+    if (isBackendDown(e)) {
+      markFallback(e)
+      throw new SkillError('backend_down')
+    }
+    throw e
+  }
 }
 
 /* ------------------------------------------------------------------ 工具 */
@@ -181,6 +271,7 @@ export async function copyText(text) {
  */
 const ERROR_TEXT = {
   not_configured: '后端未配置，当前处于本地演示模式。',
+  backend_down: '后端暂时不可用（连接不上数据库），上传与删除暂不可用；内置目录里的技能仍可浏览、下载和安装。',
   network: '网络连接失败，请检查网络后重试。',
   timeout: '请求超时，可能是技能包较大，请重试。',
   rate_limited: '上传太频繁了，请过一会儿再试。',

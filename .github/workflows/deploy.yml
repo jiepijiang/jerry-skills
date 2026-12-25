@@ -87,6 +87,14 @@ jobs:
             echo "::warning title=未注入 Supabase::线上会退回本地演示模式。"
           fi
 
+          # 内置目录（后端连不上时的兜底，见 scripts/gen-catalog.mjs）必须进产物 ——
+          # 少了它站点一打开就是「网络连接失败」，且不会报错，只是 0 个技能。
+          test -f dist/catalog.json \
+            || { echo "::error title=内置目录缺失::dist/catalog.json 没生成"; exit 1; }
+          test -f dist/skills/frontend-design.zip \
+            || { echo "::error title=内置目录缺失::dist/skills/ 没生成"; exit 1; }
+          echo "✅ 内置目录已进产物（catalog.json + skills/*.zip）"
+
       - name: 核对分享卡片标签（og / twitter）
         # 必须在**构建之后**跑：og:image 里的域名 / 子路径与 vite.config.js 的
         # REPO_NAME 是**两处独立的地方**，换仓库名时只改一处，站点照样跑，

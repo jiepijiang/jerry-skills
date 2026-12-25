@@ -99,6 +99,33 @@ npm run check:env    # 验证后端是否就绪
 
 ---
 
+## 后端不可用时：内置目录兜底（2026-12-25）
+
+2026-12-25 发现共用的 Supabase 项目（`swdnendmdmcyqnnjzytv.supabase.co`）连 DNS 都
+解析不到了（NXDOMAIN）—— 站点一打开就是「网络连接失败」，0 个技能。数据库恢复之前，
+页面至少得能浏览 / 下载 / 安装已经入库的那 42 个 UI 技能（含 `frontend-design`）。
+
+- **数据来源**：仓库里已提交的 `supabase/seed-ui/0*.sql`（那 42 个包的完整快照）。
+  `scripts/gen-catalog.mjs` 在 predev / prebuild 解析它们，生成两个**构建期产物**（已 gitignore）：
+  - `public/catalog.json` —— 42 条技能记录（含 readme / files / bundle_b64 / hash）
+  - `public/skills/<slug>.zip` —— 每个包一份 zip，给安装脚本兜底下载
+- **降级**：`src/lib/skills-api.js` 的 `readOrFallback()` —— 每次仍先打 RPC，
+  错误属于「后端不可用」（`network` / `timeout` / `server` / `http_404` / `http_5xx`）
+  就置 `fallbackActive` 并改走 `localStore`（内置目录 + 本机 localStorage）。
+  不做「已降级就短路」—— 后端恢复后下一次请求自动切回。
+  **写操作不降级**：`publishSkill` / `adminCheck` / `adminDelete` 明确抛 `backend_down`，
+  不能假装发布成功。
+- **演示种子不混入**：降级时 `localStore.useCatalogOnly()` 关掉 5 个演示种子
+  （假下载量 / 假评分），页面上只留真实入库过的技能。
+- **安装脚本兜底**：`install.sh` / `install.ps1` 在 RPC 拿不到包时改取
+  `$SITE/skills/<slug>.zip`（同样要过 PK 头校验）。RPC 正常时行为不变。
+- **横幅**：`LocalModeBanner` 多了一条「后端暂时不可用 … 当前显示的是站内内置目录」。
+
+**真正的修复仍是恢复 Supabase 项目**（到 Supabase 控制台 Restore / 重建后重跑迁移与
+`seed-ui` SQL）。内置目录只是让站点在降级期间不至于全黑。
+
+---
+
 ## 安装是怎么工作的
 
 站点是纯静态托管（GitHub Pages），没有服务端能替用户「安装」。所以安装 = **给一段能真正跑起来的命令** —— 而且是**按系统给**：
@@ -181,8 +208,9 @@ scripts/
 ├── install-sh.tpl         install.sh 模板（macOS / Linux）
 ├── install-ps1.tpl        install.ps1 模板（Windows / PowerShell）
 ├── gen-installers.mjs     predev / prebuild 钩子：把端点注入上面两个模板
+├── gen-catalog.mjs        predev / prebuild 钩子：seed SQL → public/catalog.json + public/skills/*.zip
 ├── check-supabase-env.mjs 构建期核对（分 warning / error 两档）
-└── tests/                 单测 169 条（明细见下面「验证」）
+└── tests/                 单测 174 条（明细见下面「验证」）
 
 supabase/
 ├── migrations/001-skills.sql        表 + RLS + 5 个 SECURITY DEFINER 函数
